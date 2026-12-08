@@ -9,7 +9,7 @@ from scipy.signal import welch
 from cloud_model import synthetic,evaluate
 
 st.set_page_config(page_title="ThyroTrack | Research Studio",page_icon="🩺",layout="wide")
-st.title("ThyroTrack 6.1 · Multimodal ML Studio")
+st.title("ThyroTrack 6.2 · Multimodal ML Studio")
 st.caption("Voice · hand tremor · neck surface distance | automated research pipeline")
 st.warning("Synthetic demo or consenting operator hardware test only. No patient recordings on this public deployment. Models have not been clinically validated. Do not use outputs for diagnosis, treatment or as laboratory measurements.")
 st.sidebar.header("Research workspace")
@@ -33,7 +33,7 @@ if mode=="Synthetic demonstration" and st.button("Run complete automated demonst
         st.error("Research pipeline failed: "+str(exc))
 if mode=="Live ESP32 hardware test":
     st.subheader("Live USB acquisition")
-    st.caption("Desktop Edge or Chrome · existing firmware · 115200 baud. Close any other serial connection first. No new Arduino sketch needed for testing.")
+    st.caption("Desktop Edge or Chrome · existing firmware · 115200 baud. Close any other serial connection first. After voice and tremor, position the neck sensor at your own pace and press Start neck measurement. Repeat only neck if necessary.")
     st.warning("Use your own consenting operator/test signals only, not patient recordings. Audio can be identifying. Captures are transmitted to this public cloud service for processing; the app does not intentionally save them to disk. Hosting-provider handling is not independently verified.")
     if not hasattr(st.components,"v2"):
         st.error("Streamlit components v2 is unavailable. Upgrade Streamlit to at least 1.51.")
@@ -45,6 +45,7 @@ if mode=="Live ESP32 hardware test":
     payload=event.capture
     if payload is not None:
         st.session_state.pop("result",None)
+        st.session_state.pop("neck_quality",None)
         with st.spinner("Checking captured signals and executing research models…"):
             try:
                 if not isinstance(payload,dict) or payload.get("consented") is not True or payload.get("uncovered") is not True:
@@ -53,9 +54,25 @@ if mode=="Live ESP32 hardware test":
                     raise ValueError("Invalid sample counts")
                 raw=np.asarray(payload["voice"],dtype=float)
                 a=np.asarray(payload["tremor"],dtype=float)
-                d=np.asarray(payload["neck"],dtype=float)
+                neck_raw=payload["neck"]
+                neck_status=payload.get("neck_status",["OK"]*10)
+                if not isinstance(neck_status,list) or len(neck_status)!=10 or any(status not in ("OK","INVALID") for status in neck_status):
+                    raise ValueError("Invalid neck status records")
+                valid_indices=[]
+                valid_values=[]
+                for index,(value,status) in enumerate(zip(neck_raw,neck_status)):
+                    if status=="OK":
+                        if isinstance(value,bool) or not isinstance(value,(int,float)) or not np.isfinite(value) or value!=int(value) or not 20<=value<=1200:
+                            raise ValueError(f"Invalid distance at neck reading {index+1}")
+                        valid_indices.append(index)
+                        valid_values.append(value)
+                    elif value is not None:
+                        raise ValueError("Invalid neck readings must be missing, not fabricated")
+                if len(valid_values)<8:
+                    raise ValueError("Fewer than 8 of 10 valid neck readings; repeat neck capture")
+                d=np.asarray(valid_values,dtype=float)
                 t=np.asarray(payload["elapsed_ms"],dtype=float)
-                if raw.shape!=(64000,) or a.shape!=(1000,6) or d.shape!=(10,) or t.shape!=(1000,) or not all(np.isfinite(v).all() for v in (raw,a,d,t)):
+                if raw.shape!=(64000,) or a.shape!=(1000,6) or not 8<=len(d)<=10 or d.ndim!=1 or t.shape!=(1000,) or not all(np.isfinite(v).all() for v in (raw,a,d,t)):
                     raise ValueError("Invalid signal shape or non-finite values")
                 if np.any(raw!=np.trunc(raw)) or np.any(raw< -32768) or np.any(raw>32767):
                     raise ValueError("Invalid PCM16 values")
@@ -66,6 +83,7 @@ if mode=="Live ESP32 hardware test":
                 x=raw.astype("<i2")
                 y,f,s,h=evaluate(x,a,d)
                 if not np.all(np.isfinite(s)) or not np.all(np.isfinite(h)):raise ValueError("Nonfinite model output")
+                st.session_state["neck_quality"]={"received":10,"valid":len(d),"valid_indices":valid_indices,"readings":[{"index":i,"value_mm":value,"status":status} for i,(value,status) in enumerate(zip(neck_raw,neck_status))]}
                 st.session_state["result"]=(x,a,d,y,f,s,h,datetime.datetime.now(datetime.timezone.utc).isoformat(),"live ESP32 consenting operator hardware test; not a patient")
             except Exception as exc:
                 st.error("Live research pipeline withheld: "+str(exc))
@@ -76,8 +94,12 @@ if "result" not in st.session_state:
 x,a,d,y,f,s,h,stamp,source=st.session_state["result"]
 file_prefix="synthetic" if source.startswith("synthetic") else "operator_hardware_test"
 st.caption("Acquisition source: "+source)
+neck_quality=st.session_state.get("neck_quality") if not source.startswith("synthetic") else None
+if neck_quality is None:
+    neck_quality={"received":10,"valid":len(d),"valid_indices":list(range(len(d))),"readings":[{"index":i,"value_mm":float(v),"status":"OK"} for i,v in enumerate(d)]}
+st.caption(f"Neck quality: {neck_quality['valid']}/10 valid readings. Invalid values are excluded, not replaced.")
 labels=["Normal-like","Hyperthyroid-like","Hypothyroid-like"]
-report={"source":source,"time_utc":stamp,"highest_scoring_research_class":labels[int(np.argmax(s))],"uncalibrated_scores":dict(zip(labels,map(float,s))),"experimental_raw_outputs":{"TSH":float(h[0]),"FT4":float(h[1]),"T4":None},"units":{"TSH":"uIU/mL (unverified convention)","FT4":"ng/dL (unverified convention)","T4":"unavailable"},"participant_facing_status":"Inconclusive: model validation not met","validation":{"classification_accuracy":0.4576271186440678,"balanced_accuracy":0.41480481831359023,"majority_baseline":0.4576271186440678,"TSH_log10_R2":-16.40328085928351,"FT4_log10_R2":-0.12461983733715476,"T4":"not fitted"}}
+report={"neck_acquisition":neck_quality,"source":source,"time_utc":stamp,"highest_scoring_research_class":labels[int(np.argmax(s))],"uncalibrated_scores":dict(zip(labels,map(float,s))),"experimental_raw_outputs":{"TSH":float(h[0]),"FT4":float(h[1]),"T4":None},"units":{"TSH":"uIU/mL (unverified convention)","FT4":"ng/dL (unverified convention)","T4":"unavailable"},"participant_facing_status":"Inconclusive: model validation not met","validation":{"classification_accuracy":0.4576271186440678,"balanced_accuracy":0.41480481831359023,"majority_baseline":0.4576271186440678,"TSH_log10_R2":-16.40328085928351,"FT4_log10_R2":-0.12461983733715476,"T4":"not fitted"}}
 st.subheader("Experimental results")
 st.info("Highest-scoring class: "+report["highest_scoring_research_class"]+" · not a patient classification")
 st.caption("Participant-facing result: Inconclusive. Raw outputs below are for investigator demonstration only.")
@@ -100,7 +122,8 @@ with tabs[2]:
     freq,power=welch(np.linalg.norm(a[:,:3],axis=1),fs=100,nperseg=256)
     st.line_chart(pd.Series(power,index=freq,name="Acceleration PSD"))
 with tabs[3]:
-    st.line_chart(pd.Series(d,name="Surface distance (mm)"))
+    st.line_chart(pd.Series([r["value_mm"] for r in neck_quality["readings"]],index=[r["index"]+1 for r in neck_quality["readings"]],name="Surface distance (mm)",dtype=float))
+    st.dataframe(pd.DataFrame(neck_quality["readings"]),hide_index=True)
     st.metric("Median distance",f"{np.median(d):.1f} mm")
     st.caption("External surface distance is not thyroid gland size.")
 with tabs[4]:
@@ -120,7 +143,7 @@ with tabs[6]:
     def p(t,style="BodyText"):return Paragraph(escape(str(t)),styles[style])
     rows=[["Target","Raw experimental output"],["Highest scoring class",report["highest_scoring_research_class"]],*[[k,f"{v:.5f}"] for k,v in zip(labels,s)],["TSH",f"{h[0]:.5g} (unit unverified)"],["FT4",f"{h[1]:.5g} (unit unverified)"],["T4","Not fitted"]]
     table=Table([[p(v) for v in row] for row in rows],colWidths=[165,310]);table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DCEFEA")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F3F6F7")])]))
-    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),Spacer(1,12),p("64,000 voice samples · 1,000 tremor samples · 10 neck distance readings"),Spacer(1,12),table,Spacer(1,12),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
+    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),Spacer(1,12),p(f"64,000 voice samples · 1,000 tremor samples · {neck_quality['received']} neck readings ({neck_quality['valid']} valid); invalid readings excluded."),Spacer(1,12),table,Spacer(1,12),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
     st.download_button("Download investigator PDF",out.getvalue(),"thyrotrack_"+file_prefix+"_report.pdf",mime="application/pdf",type="primary")
     st.download_button("Download research JSON",json.dumps(report,indent=2),"thyrotrack_"+file_prefix+"_report.json",mime="application/json")
     st.download_button("Download voice WAV",wav.getvalue(),file_prefix+"_voice.wav",mime="audio/wav")

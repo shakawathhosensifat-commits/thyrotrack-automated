@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import welch
 from cloud_model import synthetic,evaluate
+from hormone_pattern import hormone_pattern
 
 
 def voice_quality(raw):
@@ -24,7 +25,7 @@ def safe_evaluate(x,a,d):
     return y,f,s,h
 
 st.set_page_config(page_title="ThyroTrack | Research Studio",page_icon="🩺",layout="wide")
-st.title("ThyroTrack 6.4 · Multimodal ML Studio")
+st.title("ThyroTrack 6.5 · Multimodal ML Studio")
 st.caption("Voice · hand tremor · neck surface distance | automated research pipeline")
 st.warning("Synthetic demo or consenting operator hardware test only. No patient recordings on this public deployment. Models have not been clinically validated. Do not use outputs for diagnosis, treatment or as laboratory measurements.")
 st.sidebar.header("Research workspace")
@@ -141,6 +142,8 @@ if neck_quality is None:
 st.caption(f"Neck quality: {neck_quality['valid']}/10 valid readings. Invalid values are excluded, not replaced.")
 labels=["Normal-like","Hyperthyroid-like","Hypothyroid-like"]
 report={"inference_status":inference_status,"voice_acquisition":quality,"model_executed":bool(model_ready),"neck_acquisition":neck_quality,"source":source,"time_utc":stamp,"highest_scoring_research_class":labels[int(np.argmax(s))] if model_ready else None,"uncalibrated_scores":dict(zip(labels,map(float,s))) if model_ready else {},"experimental_raw_outputs":{"TSH":float(h[0]) if model_ready else None,"FT4":float(h[1]) if model_ready else None,"T4":None},"units":{"TSH":"uIU/mL (unverified convention)","FT4":"ng/dL (unverified convention)","T4":"unavailable"},"participant_facing_status":"Inconclusive: model validation not met","validation":{"classification_accuracy":0.4576271186440678,"balanced_accuracy":0.41480481831359023,"majority_baseline":0.4576271186440678,"TSH_log10_R2":-16.40328085928351,"FT4_log10_R2":-0.12461983733715476,"T4":"not fitted"}}
+pattern=hormone_pattern(report["experimental_raw_outputs"]["TSH"],report["experimental_raw_outputs"]["FT4"],report["highest_scoring_research_class"])
+report["predicted_hormone_pattern"]=pattern
 st.subheader("Experimental results")
 st.write("**Inference status:** "+inference_status)
 if model_ready:
@@ -151,6 +154,20 @@ st.caption("Participant-facing result: Inconclusive. Raw outputs below are for i
 for c,k,v in zip(st.columns(3),["TSH","FT4","T4"],[report["experimental_raw_outputs"][k] for k in ["TSH","FT4","T4"]]):
     c.metric(k,("Not fitted" if k=="T4" else "Not evaluated") if v is None else f"{v:.5g}")
     c.caption(report["units"][k]+" · unvalidated")
+st.subheader("Predicted hormone reference-range pattern")
+st.caption("Illustrative research rules applied to unvalidated estimates, assuming TSH in uIU/mL and FT4 in ng/dL. Units have not been verified; not a blood-test interpretation or diagnosis.")
+st.write("**Hormone-based pattern:** "+pattern["label"])
+st.caption(pattern["detail"])
+st.write("**Reference intervals:** TSH 0.4–4.8 uIU/mL · FT4 0.8–1.9 ng/dL")
+if "tsh_range" in pattern:
+    st.write("TSH: "+pattern["tsh_range"]+" · FT4: "+pattern["ft4_range"])
+st.caption("Illustrative adult intervals from MedlinePlus; laboratory, age and pregnancy-specific ranges can differ. [TSH reference](https://medlineplus.gov/ency/article/003684.htm) · [FT4 reference](https://medlineplus.gov/ency/article/003517.htm)")
+if pattern["agreement"]=="Disagree":
+    st.warning("The hormone-based pattern and signal classifier disagree. Neither is clinically validated; the overall participant-facing result remains inconclusive.")
+elif pattern["agreement"]=="Agree":
+    st.info("Both experimental methods give the same pattern. Agreement does not establish diagnostic validity.")
+else:
+    st.info("The two experimental methods are not comparable for this result.")
 tabs=st.tabs(["Model explorer","Voice & acoustics","Tremor","Neck surface","Features","Validation","Export"])
 with tabs[0]:
     if model_ready:
@@ -221,8 +238,9 @@ with tabs[6]:
     for k in ["TSH","FT4","T4"]:
         v=report["experimental_raw_outputs"][k]
         rows.append([k,("Not fitted" if k=="T4" else "Not evaluated") if v is None else f"{v:.5g} (unit unverified)"])
+    rows.extend([["Predicted hormone pattern",pattern["label"]],["Pattern detail",pattern["detail"]],["TSH / FT4 reference status",pattern.get("tsh_range","Unavailable")+" / "+pattern.get("ft4_range","Unavailable")],["Agreement with classifier",pattern["agreement"]]])
     table=Table([[p(v) for v in row] for row in rows],colWidths=[165,310]);table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DCEFEA")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F3F6F7")])]))
-    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),p("Inference status: "+inference_status),p(f"Voice quality: {quality['flag']}; peak {quality['peak']}; RMS {quality['rms']:.1f}; clipped {quality['clip']}. Flagged audio is not validated for inference."),Spacer(1,12),p(f"64,000 voice samples · 1,000 tremor samples · {neck_quality['received']} neck readings ({neck_quality['valid']} valid); invalid readings excluded."),Spacer(1,12),table,Spacer(1,12),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
+    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),p("Inference status: "+inference_status),p(f"Voice quality: {quality['flag']}; peak {quality['peak']}; RMS {quality['rms']:.1f}; clipped {quality['clip']}. Flagged audio is not validated for inference."),Spacer(1,12),p(f"64,000 voice samples · 1,000 tremor samples · {neck_quality['received']} neck readings ({neck_quality['valid']} valid); invalid readings excluded."),Spacer(1,12),table,Spacer(1,12),p("Illustrative reference intervals: TSH 0.4–4.8 uIU/mL; FT4 0.8–1.9 ng/dL (MedlinePlus). Units are unverified; laboratory-specific ranges differ. Rule output is a research pattern, not thyroid status."),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
     st.download_button("Download investigator PDF",out.getvalue(),"thyrotrack_"+file_prefix+"_report.pdf",mime="application/pdf",type="primary")
     st.download_button("Download research JSON",json.dumps(report,indent=2),"thyrotrack_"+file_prefix+"_report.json",mime="application/json")
     st.download_button("Download voice WAV",wav.getvalue(),file_prefix+"_voice.wav",mime="audio/wav")

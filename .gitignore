@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env*
+.streamlit/secrets.toml
+*.wav
+*.csv
+*.xlsx
+*.pdf
+*.ipynb
+research_report.json
+Thyroid_Data*/
+ThyroTrack_ML/

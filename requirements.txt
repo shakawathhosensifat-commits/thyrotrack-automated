@@ -6,5 +6,5 @@ scikit-learn==1.8.0
 joblib==1.5.3
 openpyxl==3.1.5
 pyserial==3.5
-streamlit>=1.40,<2
+streamlit>=1.51,<2
 reportlab>=4.2,<5

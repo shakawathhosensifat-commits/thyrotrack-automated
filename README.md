@@ -1,3 +1,3 @@
-# ThyroTrack 6 — Streamlit research studio
+# ThyroTrack 6 | Cloud research demo
 
-This repository currently contains a cloud launcher. To enable the synthetic demo, upload the reviewed `ThyroTrack_6_Automated_Streamlit.zip` to the repository root, only after authorization to publish its fitted model parameters. This repository is public. Never upload patient recordings, laboratory records or secrets. The cloud app does not access local USB sensors; real acquisition requires the private local edition. Research use only; no clinical validation. T4 model not fitted.
+Run `pip install -r requirements.txt` followed by `streamlit run streamlit_app.py`. Streamlit Community Cloud entrypoint: `streamlit_app.py`, branch `main`, Python 3.12. This hosted edition accepts synthetic data only. It runs V10-style feature extraction and aggregate linear coefficients converted from the local fitted models (float32). No raw patient data are included. Classification, TSH and FT4 outputs are unvalidated research outputs; T4 was not fitted. Use the private local edition for real ESP32 acquisition. Do not upload clinical recordings, reports, or secrets.

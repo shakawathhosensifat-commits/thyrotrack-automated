@@ -7,10 +7,42 @@ class ByteReader {
   async expect(prefix,deadline){while(true){let s=await this.line(deadline);if(s.startsWith("ERROR,"))throw Error(s);if(s.startsWith(prefix))return s}}
 }
 
+
+async function readNeck(wire,show,deadline){
+  const rows=[],issues=[];let lines=0;
+  while(true){
+    const l=await wire.line(deadline);
+    if(l==="NECK_END")break;
+    if(++lines>32)throw Error("Neck response exceeded expected length; reconnect required");
+    if(l.startsWith("ERROR,"))throw Error(l);
+    const p=l.split(","),idx=Number(p[1]),v=Number(p[2]);
+    if(p.length!==4||p[0]!=="N"||p[1].trim()===""||!Number.isInteger(idx)||idx<0||idx>=10||idx!==rows.length){
+      issues.push("Unexpected or out-of-sequence row "+(rows.length+1));continue;
+    }
+    const ok=p[3]==="OK"&&p[2].trim()!==""&&Number.isInteger(v)&&v>=20&&v<=1200;
+    rows.push({index:idx,value:ok?v:null,status:ok?"OK":"INVALID"});
+    if(!ok)issues.push("Reading "+(idx+1)+": "+(p[3]==="INVALID"?"sensor INVALID (out of range or timeout)":"invalid status or distance"));
+    const valid=rows.filter(r=>r.status==="OK").length;
+    show("Neck: "+rows.length+"/10 received · "+valid+" valid"+(ok?"":" · reading "+(idx+1)+" invalid"),70+20*rows.length/10);
+  }
+  const valid=rows.filter(r=>r.status==="OK").length;
+  return {rows,valid,issues,ok:rows.length===10&&valid>=8&&!issues.some(x=>x.startsWith("Unexpected"))};
+}
+
 export default function({parentElement,setTriggerValue}){
   const root=parentElement.querySelector(".serial-panel");
   const start=root.querySelector(".start"),cancel=root.querySelector(".cancel"),status=root.querySelector(".status"),progress=root.querySelector("progress"),consent=root.querySelector(".consent"),surface=root.querySelector(".surface");
-  let port=null,reader=null,writer=null,active=false,aborted=false;
+  let port=null,reader=null,writer=null,active=false,aborted=false,readyResolve=null;
+  const neckButton=document.createElement("button");
+  neckButton.type="button";neckButton.className="start";neckButton.textContent="Start neck measurement";neckButton.hidden=true;neckButton.disabled=true;
+  root.querySelector(".controls").appendChild(neckButton);
+  neckButton.onclick=()=>{if(readyResolve){const done=readyResolve;readyResolve=null;neckButton.disabled=true;neckButton.hidden=true;done(true)}};
+  function waitNeck(message){
+    if(aborted)throw Error("Cancelled");
+    show(message,70);neckButton.hidden=false;neckButton.disabled=false;
+    return new Promise((resolve,reject)=>{readyResolve=ok=>{if(ok)resolve();else reject(Error("Cancelled"))}});
+  }
+  function cancelNeck(){if(readyResolve){const done=readyResolve;readyResolve=null;done(false)}neckButton.hidden=true;neckButton.disabled=true;}
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const show=(s,n)=>{status.textContent=s;progress.value=n};
   const send=async s=>{if(aborted)throw Error("Cancelled");await writer.write(new TextEncoder().encode(s+"\n"))};
@@ -18,7 +50,7 @@ export default function({parentElement,setTriggerValue}){
   async function prep(text,n){for(let s=8;s>0;s--){if(aborted)throw Error("Cancelled");show(text+" · starting in "+s+" s",n);await sleep(1000)}}
   consent.onchange=()=>start.disabled=!consent.checked||active||!surface.checked;
   surface.onchange=()=>start.disabled=!consent.checked||active||!surface.checked;
-  cancel.onclick=()=>{aborted=true;cancel.disabled=true;show("Cancelling. Reset ESP32 if capture was interrupted.",0);reader?.cancel().catch(()=>{})};
+  cancel.onclick=()=>{aborted=true;cancelNeck();cancel.disabled=true;show("Cancelling. Reset ESP32 if capture was interrupted.",0);reader?.cancel().catch(()=>{})};
   start.onclick=async()=>{
     if(active||!consent.checked||!surface.checked)return;
     if(!navigator.serial){show("Web Serial unavailable. Use desktop Edge or Chrome over HTTPS.",0);return}
@@ -50,16 +82,25 @@ export default function({parentElement,setTriggerValue}){
       const a=[],times=[],td=Date.now()+55000;
       while(true){const l=await wire.line(td);if(l==="TREMOR_END")break;const p=l.split(",");if(p.length!==10||p[0]!=="T"||p[9]!=="OK"||p[1]===""||Number(p[1])!==a.length||a.length>=1000||p.slice(2,9).some(v=>v.trim()===""||!Number.isFinite(Number(v))))throw Error("Invalid or missing tremor row");times.push(Number(p[2]));a.push(p.slice(3,9).map(Number));if(a.length%100===0)show("Tremor "+a.length+"/1000",38+25*a.length/1000)}
       if(a.length!==1000||times.some((t,i)=>t<0||(i&&t<=times[i-1]))||times.at(-1)-times[0]<8000||times.at(-1)-times[0]>12000)throw Error("Tremor count or timing outside protocol");
-      await sleep(1800);await prep("Neck: fixed holder, consistent angle, uncovered with consent; no pressure",70);await send("N");
-      if(await wire.expect("NECK_BEGIN,",Date.now()+12000)!=="NECK_BEGIN,10,300")throw Error("Unexpected neck header");
-      const d=[],nd=Date.now()+18000;
-      while(true){const l=await wire.line(nd);if(l==="NECK_END")break;const p=l.split(","),v=Number(p[2]);if(p.length!==4||p[0]!=="N"||p[3]!=="OK"||p[1]===""||Number(p[1])!==d.length||d.length>=10||p[2]===""||!Number.isFinite(v)||v<20||v>1200)throw Error("Invalid or missing neck row");d.push(v);show("Neck "+d.length+"/10",70+20*d.length/10)}
-      if(d.length!==10)throw Error("Incomplete neck capture");
+      await sleep(1800);
+      let neck=null,attempt=0;
+      let prompt="Voice and tremor saved in this session. Position the neck sensor securely, then click Start neck measurement. No countdown.";
+      while(!neck){
+        await waitNeck(prompt);
+        attempt++;
+        await send("N");
+        if(await wire.expect("NECK_BEGIN,",Date.now()+15000)!=="NECK_BEGIN,10,300")throw Error("Unexpected neck header");
+        show("Collecting ten neck readings; keep sensor fixed.",70);
+        const result=await readNeck(wire,show,Date.now()+30000);
+        await sleep(1800);
+        if(result.ok){neck=result;break}
+        prompt="Neck attempt "+attempt+": "+result.valid+"/10 valid, "+result.rows.length+"/10 received. "+result.issues.slice(0,4).join("; ")+". Adjust sensor and click to retry ONLY neck. Voice and tremor retained.";
+      }
       if(aborted)throw Error("Cancelled");
-      output={voice:samples,tremor:a,elapsed_ms:times,neck:d,consented:true,uncovered:true};show("All captures complete. Sending to cloud for research inference…",100);
+      output={voice:samples,tremor:a,elapsed_ms:times,neck:neck.rows.map(r=>r.value),neck_status:neck.rows.map(r=>r.status),neck_attempts:attempt,consented:true,uncovered:true};show("All captures complete. Sending to cloud for research inference…",100);
     }catch(e){show("Capture stopped: "+e.message,0)}
-    finally{await close();active=false;cancel.disabled=true;consent.disabled=false;surface.disabled=false;start.disabled=!consent.checked||!surface.checked;}
+    finally{cancelNeck();await close();active=false;cancel.disabled=true;consent.disabled=false;surface.disabled=false;start.disabled=!consent.checked||!surface.checked;}
     if(output&&!aborted)setTriggerValue("capture",output)
   };
-  return ()=>{aborted=true;close().catch(()=>{})};
+  return ()=>{aborted=true;cancelNeck();close().catch(()=>{})};
 }

@@ -1,5 +1,5 @@
 """Hosted synthetic and consenting operator hardware-test research demo. No patient records."""
-import io,json,datetime,wave
+import io,json,datetime,wave,hashlib
 from pathlib import Path
 from xml.sax.saxutils import escape
 import streamlit as st
@@ -24,7 +24,7 @@ def safe_evaluate(x,a,d):
     return y,f,s,h
 
 st.set_page_config(page_title="ThyroTrack | Research Studio",page_icon="🩺",layout="wide")
-st.title("ThyroTrack 6.3 · Multimodal ML Studio")
+st.title("ThyroTrack 6.4 · Multimodal ML Studio")
 st.caption("Voice · hand tremor · neck surface distance | automated research pipeline")
 st.warning("Synthetic demo or consenting operator hardware test only. No patient recordings on this public deployment. Models have not been clinically validated. Do not use outputs for diagnosis, treatment or as laboratory measurements.")
 st.sidebar.header("Research workspace")
@@ -32,8 +32,13 @@ st.sidebar.info("Live hardware test uses Web Serial and sends captured signals t
 st.sidebar.metric("Internal CV accuracy","45.8%")
 st.sidebar.caption("Balanced accuracy 41.5% · 60 participants · 205 features · no external validation")
 st.sidebar.caption("T4 regression is not fitted; TSH and FT4 failed internal validation.")
-mode=st.sidebar.radio("Acquisition mode",["Synthetic demonstration","Live ESP32 hardware test"],on_change=lambda: st.session_state.pop("result",None))
-if st.sidebar.button("Clear session"):st.session_state.pop("result",None);st.rerun()
+def clear_acquisition():
+    for k in ("result","neck_quality","model_error"):
+        st.session_state.pop(k,None)
+mode=st.sidebar.radio("Acquisition mode",["Synthetic demonstration","Live ESP32 hardware test"],on_change=clear_acquisition)
+if st.sidebar.button("Clear session"):
+    clear_acquisition()
+    st.rerun()
 for c,(name,value) in zip(st.columns(3),[("Voice PCM16","64,000"),("Tremor","1,000"),("Neck distance","10")]):c.metric(name,value+" samples")
 if mode=="Synthetic demonstration" and st.button("Run complete automated demonstration",type="primary"):
     progress=st.progress(0,text="Generating synthetic signals")
@@ -58,9 +63,10 @@ if mode=="Live ESP32 hardware test":
     component=st.components.v2.component("thyrotrack_serial_capture",html=html,css=css,js=(Path(__file__).parent/"serial_capture.js").read_text(encoding="utf-8"))
     event=component(key="live_capture",on_capture_change=lambda:None)
     payload=event.capture
-    if payload is not None:
-        st.session_state.pop("result",None)
-        st.session_state.pop("neck_quality",None)
+    digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest() if payload is not None else None
+    if digest is not None and digest!=st.session_state.get("last_capture_digest"):
+        st.session_state["last_capture_digest"]=digest
+        clear_acquisition()
         with st.spinner("Checking captured signals and executing research models…"):
             try:
                 if not isinstance(payload,dict) or payload.get("consented") is not True or payload.get("uncovered") is not True:
@@ -100,7 +106,8 @@ if mode=="Live ESP32 hardware test":
                     try:
                         y,f,s,h=safe_evaluate(x,a,d)
                     except Exception as exc:
-                        st.warning("Acquisition retained; model execution failed: "+str(exc))
+                        st.session_state["model_error"]=type(exc).__name__+": "+str(exc)[:300]
+                        st.warning("Acquisition retained; model execution failed. See Model explorer.")
                 st.session_state["neck_quality"]={"received":10,"valid":len(d),"valid_indices":valid_indices,"readings":[{"index":i,"value_mm":value,"status":status} for i,(value,status) in enumerate(zip(neck_raw,neck_status))]}
                 st.session_state["result"]=(x,a,d,y,f,s,h,datetime.datetime.now(datetime.timezone.utc).isoformat(),"live ESP32 consenting operator hardware test; not a patient")
             except Exception as exc:
@@ -111,16 +118,18 @@ if "result" not in st.session_state:
     st.stop()
 x,a,d,y,f,s,h,stamp,source=st.session_state["result"]
 quality=voice_quality(x.astype(float))
-if quality["flag"]=="LOW_SIGNAL_REVIEW" and s is None:
-    st.warning("Acquisition complete. Voice amplitude is below the engineering review thresholds. Inspect the waveform and listen before deciding whether to repeat the capture. Low amplitude alone does not establish speech quality.")
-    reviewed=st.checkbox("I reviewed the voice recording and understand that exploratory scores from this weak signal are unreliable.",key="review_"+stamp)
-    if st.button("Run exploratory analysis on flagged audio",disabled=not reviewed):
-        try:
-            y,f,s,h=safe_evaluate(x,a,d)
-            st.session_state["result"]=(x,a,d,y,f,s,h,stamp,source)
-        except Exception as exc:
-            st.error("Model output unavailable; recording retained: "+str(exc))
 model_ready=s is not None and h is not None
+model_error=st.session_state.get("model_error")
+if model_ready:
+    inference_status="Executed — experimental outputs only"
+elif quality["flag"] in ("NO_VARIABLE_SIGNAL","CLIPPING_REVIEW"):
+    inference_status="Withheld — constant or excessively clipped audio"
+elif model_error:
+    inference_status="Execution failed — retry available"
+elif quality["flag"]=="LOW_SIGNAL_REVIEW":
+    inference_status="Awaiting voice review and explicit exploratory analysis"
+else:
+    inference_status="Not evaluated — retry available"
 file_prefix="synthetic" if source.startswith("synthetic") else "operator_hardware_test"
 st.caption("Acquisition source: "+source)
 st.write(f"Voice quality: {quality['flag']} | Peak {quality['peak']} | RMS {quality['rms']:.1f} | Clipped {quality['clip']}")
@@ -131,12 +140,13 @@ if neck_quality is None:
     neck_quality={"received":10,"valid":len(d),"valid_indices":list(range(len(d))),"readings":[{"index":i,"value_mm":float(v),"status":"OK"} for i,v in enumerate(d)]}
 st.caption(f"Neck quality: {neck_quality['valid']}/10 valid readings. Invalid values are excluded, not replaced.")
 labels=["Normal-like","Hyperthyroid-like","Hypothyroid-like"]
-report={"voice_acquisition":quality,"model_executed":bool(model_ready),"neck_acquisition":neck_quality,"source":source,"time_utc":stamp,"highest_scoring_research_class":labels[int(np.argmax(s))] if model_ready else None,"uncalibrated_scores":dict(zip(labels,map(float,s))) if model_ready else {},"experimental_raw_outputs":{"TSH":float(h[0]) if model_ready else None,"FT4":float(h[1]) if model_ready else None,"T4":None},"units":{"TSH":"uIU/mL (unverified convention)","FT4":"ng/dL (unverified convention)","T4":"unavailable"},"participant_facing_status":"Inconclusive: model validation not met","validation":{"classification_accuracy":0.4576271186440678,"balanced_accuracy":0.41480481831359023,"majority_baseline":0.4576271186440678,"TSH_log10_R2":-16.40328085928351,"FT4_log10_R2":-0.12461983733715476,"T4":"not fitted"}}
+report={"inference_status":inference_status,"voice_acquisition":quality,"model_executed":bool(model_ready),"neck_acquisition":neck_quality,"source":source,"time_utc":stamp,"highest_scoring_research_class":labels[int(np.argmax(s))] if model_ready else None,"uncalibrated_scores":dict(zip(labels,map(float,s))) if model_ready else {},"experimental_raw_outputs":{"TSH":float(h[0]) if model_ready else None,"FT4":float(h[1]) if model_ready else None,"T4":None},"units":{"TSH":"uIU/mL (unverified convention)","FT4":"ng/dL (unverified convention)","T4":"unavailable"},"participant_facing_status":"Inconclusive: model validation not met","validation":{"classification_accuracy":0.4576271186440678,"balanced_accuracy":0.41480481831359023,"majority_baseline":0.4576271186440678,"TSH_log10_R2":-16.40328085928351,"FT4_log10_R2":-0.12461983733715476,"T4":"not fitted"}}
 st.subheader("Experimental results")
+st.write("**Inference status:** "+inference_status)
 if model_ready:
     st.info("Highest-scoring class: "+report["highest_scoring_research_class"]+" · not a patient classification")
 else:
-    st.info("Acquisition completed. Model output withheld or unavailable; raw signals and acquisition report remain available.")
+    st.info("Acquisition complete. Open Model explorer below to see the reason and run or retry eligible research analysis without new measurements.")
 st.caption("Participant-facing result: Inconclusive. Raw outputs below are for investigator demonstration only.")
 for c,k,v in zip(st.columns(3),["TSH","FT4","T4"],[report["experimental_raw_outputs"][k] for k in ["TSH","FT4","T4"]]):
     c.metric(k,("Not fitted" if k=="T4" else "Not evaluated") if v is None else f"{v:.5g}")
@@ -146,7 +156,30 @@ with tabs[0]:
     if model_ready:
         st.bar_chart(pd.Series(s,index=labels,name="Uncalibrated class score"))
     else:
-        st.info("No model scores for this acquisition.")
+        st.info(inference_status)
+        if model_error:
+            st.error("Model execution error: "+model_error)
+        if quality["flag"] in ("LOW_SIGNAL_REVIEW","CHECK_WAVEFORM"):
+            reviewed=True
+            if quality["flag"]=="LOW_SIGNAL_REVIEW":
+                st.warning("Weak audio may not contain reliable speech features. Listen before choosing exploratory analysis.")
+                audio_buffer=io.BytesIO()
+                with wave.open(audio_buffer,"wb") as w:
+                    w.setparams((1,2,16000,0,"NONE","not compressed"))
+                    w.writeframes(x.astype("<i2").tobytes())
+                st.audio(audio_buffer.getvalue(),format="audio/wav")
+                reviewed=st.checkbox("I reviewed the audio and understand that exploratory outputs are unreliable.",key="review_"+stamp)
+            if st.button("Run / retry exploratory ML analysis",type="primary",disabled=not reviewed,key="inference_"+stamp):
+                with st.spinner("Executing multimodal research models…"):
+                    try:
+                        y,f,s,h=safe_evaluate(x,a,d)
+                        st.session_state["result"]=(x,a,d,y,f,s,h,stamp,source)
+                        st.session_state.pop("model_error",None)
+                    except Exception as exc:
+                        st.session_state["model_error"]=type(exc).__name__+": "+str(exc)[:300]
+                st.rerun()
+        else:
+            st.warning("Repeat the voice capture: constant or excessively clipped audio cannot support inference. Raw data and the acquisition report remain exportable.")
     st.caption("These are model scores, not disease probabilities. Classifier performs no better than the majority baseline.")
 with tabs[1]:
     st.line_chart(pd.DataFrame({"time (s)":np.arange(len(x))[::32]/16000,"PCM16":x[::32]}).set_index("time (s)"))
@@ -189,7 +222,7 @@ with tabs[6]:
         v=report["experimental_raw_outputs"][k]
         rows.append([k,("Not fitted" if k=="T4" else "Not evaluated") if v is None else f"{v:.5g} (unit unverified)"])
     table=Table([[p(v) for v in row] for row in rows],colWidths=[165,310]);table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DCEFEA")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F3F6F7")])]))
-    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),p(f"Voice quality: {quality['flag']}; peak {quality['peak']}; RMS {quality['rms']:.1f}; clipped {quality['clip']}. Flagged audio is not validated for inference."),Spacer(1,12),p(f"64,000 voice samples · 1,000 tremor samples · {neck_quality['received']} neck readings ({neck_quality['valid']} valid); invalid readings excluded."),Spacer(1,12),table,Spacer(1,12),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
+    SimpleDocTemplate(out,pagesize=A4).build([p("ThyroTrack 6 | Investigator report","Title"),p(source.upper(),"Heading2"),p(stamp),p("Research only: not a diagnosis or measured laboratory value."),p("Inference status: "+inference_status),p(f"Voice quality: {quality['flag']}; peak {quality['peak']}; RMS {quality['rms']:.1f}; clipped {quality['clip']}. Flagged audio is not validated for inference."),Spacer(1,12),p(f"64,000 voice samples · 1,000 tremor samples · {neck_quality['received']} neck readings ({neck_quality['valid']} valid); invalid readings excluded."),Spacer(1,12),table,Spacer(1,12),p("Participant-facing status: Inconclusive — validation not met."),p("Internal classification accuracy 45.8%; balanced accuracy 41.5%; majority baseline 45.8%. TSH and FT4 regression failed validation. T4 not fitted. No external validation.")])
     st.download_button("Download investigator PDF",out.getvalue(),"thyrotrack_"+file_prefix+"_report.pdf",mime="application/pdf",type="primary")
     st.download_button("Download research JSON",json.dumps(report,indent=2),"thyrotrack_"+file_prefix+"_report.json",mime="application/json")
     st.download_button("Download voice WAV",wav.getvalue(),file_prefix+"_voice.wav",mime="audio/wav")
